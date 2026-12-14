@@ -1,0 +1,636 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  The Lilac Project — Serverless AWS Production Infrastructure.
+  Provisions private S3 buckets (Frontend, Staging, Gallery), CloudFront OAC with
+  hardened security headers, DynamoDB Submissions table, Cognito Curator User Pool,
+  HTTP API Gateway with JWT auth and throttling, and Lambda backend handlers.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - prod
+      - staging
+    Description: Deployment environment identifier.
+
+  AllowedOrigin:
+    Type: String
+    Default: 'http://localhost:3000'
+    Description: >
+      Exact HTTPS origin allowed for CORS (e.g., https://d123456.cloudfront.net or
+      https://thelilacproject.com). Update this parameter after initial stack creation
+      to match your CloudFront or custom domain.
+
+  StagingRetentionDays:
+    Type: Number
+    Default: 14
+    MinValue: 1
+    MaxValue: 90
+    Description: Days before unapproved portraits in the private staging bucket auto-expire.
+
+Resources:
+  # ===========================================================================
+  # 1. S3 BUCKETS (All Private, Encrypted at Rest, TLS-Only Bucket Policies)
+  # ===========================================================================
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'lilac-frontend-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  StagingBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'lilac-staging-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireUnreviewedUploads
+            Status: Enabled
+            Prefix: staging/
+            ExpirationInDays: !Ref StagingRetentionDays
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - Content-Type
+              - x-amz-server-side-encryption
+            AllowedMethods:
+              - PUT
+              - GET
+              - HEAD
+            AllowedOrigins:
+              - !Ref AllowedOrigin
+            MaxAge: 300
+
+  StagingBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StagingBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnforceTLSOnly
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt StagingBucket.Arn
+              - !Sub '${StagingBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  GalleryBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'lilac-gallery-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  # ===========================================================================
+  # 2. CLOUDFRONT ORIGIN ACCESS CONTROL, SECURITY HEADERS & DISTRIBUTION
+  # ===========================================================================
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub 'lilac-oac-${EnvironmentName}-${AWS::Region}'
+        Description: SigV4 OAC for The Lilac Project S3 origins
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub 'lilac-security-headers-${EnvironmentName}'
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 63072000
+            IncludeSubdomains: true
+            Preload: true
+            Override: true
+          ContentTypeOptions:
+            Override: true
+          FrameOptions:
+            FrameOption: SAMEORIGIN
+            Override: true
+          ReferrerPolicy:
+            ReferrerPolicy: strict-origin-when-cross-origin
+            Override: true
+          ContentSecurityPolicy:
+            Override: true
+            ContentSecurityPolicy: !Sub >-
+              default-src 'self';
+              img-src 'self' data: blob: https://*.cloudfront.net https://${StagingBucket.RegionalDomainName};
+              style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
+              font-src 'self' https://fonts.gstatic.com;
+              connect-src 'self' https://*.execute-api.${AWS::Region}.amazonaws.com https://${StagingBucket.RegionalDomainName} https://cognito-idp.${AWS::Region}.amazonaws.com;
+              frame-ancestors 'self';
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: FrontendS3Origin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt CloudFrontOAC.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+          - Id: GalleryS3Origin
+            DomainName: !GetAtt GalleryBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt CloudFrontOAC.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: FrontendS3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+        CacheBehaviors:
+          - PathPattern: media/*
+            TargetOriginId: GalleryS3Origin
+            ViewerProtocolPolicy: redirect-to-https
+            Compress: true
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 10
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 10
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontOACRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                'AWS:SourceArn': !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}'
+          - Sid: EnforceTLSOnly
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt FrontendBucket.Arn
+              - !Sub '${FrontendBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  GalleryBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref GalleryBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontOACMediaRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${GalleryBucket.Arn}/media/*'
+            Condition:
+              StringEquals:
+                'AWS:SourceArn': !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}'
+          - Sid: EnforceTLSOnly
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt GalleryBucket.Arn
+              - !Sub '${GalleryBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  # ===========================================================================
+  # 3. DYNAMODB SUBMISSIONS TABLE (Encrypted, PITR Enabled, GSI by Status)
+  # ===========================================================================
+  SubmissionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'lilac-submissions-${EnvironmentName}'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: StatusCreatedIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ===========================================================================
+  # 4. COGNITO USER POOL (Admin-Created Curators Only — No Public Signups)
+  # ===========================================================================
+  CuratorUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub 'lilac-curators-${EnvironmentName}'
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+
+  CuratorUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub 'lilac-curator-spa-${EnvironmentName}'
+      UserPoolId: !Ref CuratorUserPool
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 7
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+
+  # ===========================================================================
+  # 5. LEAST-PRIVILEGE LAMBDA ROLES & SERVERLESS API HANDLERS
+  # ===========================================================================
+  PublicApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'lilac-public-api-role-${EnvironmentName}-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LilacPublicAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:Query
+                Resource:
+                  - !GetAtt SubmissionsTable.Arn
+                  - !Sub '${SubmissionsTable.Arn}/index/StatusCreatedIndex'
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource: !Sub '${StagingBucket.Arn}/staging/*'
+
+  CuratorApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'lilac-curator-api-role-${EnvironmentName}-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LilacCuratorAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                Resource:
+                  - !GetAtt SubmissionsTable.Arn
+                  - !Sub '${SubmissionsTable.Arn}/index/StatusCreatedIndex'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:DeleteObject
+                Resource: !Sub '${StagingBucket.Arn}/staging/*'
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub '${GalleryBucket.Arn}/media/*'
+
+  PublicApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'lilac-public-api-${EnvironmentName}'
+      Runtime: nodejs20.x
+      Handler: index.handler
+      Role: !GetAtt PublicApiRole.Arn
+      Timeout: 15
+      MemorySize: 256
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref SubmissionsTable
+          STAGING_BUCKET: !Ref StagingBucket
+          CLOUDFRONT_DOMAIN: !GetAtt CloudFrontDistribution.DomainName
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+      Code:
+        ZipFile: |
+          const c=require('node:crypto'),{DynamoDBClient:D}=require('@aws-sdk/client-dynamodb'),{DynamoDBDocumentClient:DC,QueryCommand:Q,PutCommand:P}=require('@aws-sdk/lib-dynamodb');
+          const E=process.env,R=E.AWS_REGION||'us-east-1',T=E.TABLE_NAME,SB=E.STAGING_BUCKET,CF=E.CLOUDFRONT_DOMAIN,AO=E.ALLOWED_ORIGIN,db=DC.from(new D({region:R}));
+          const has=(a,v,d)=>a.includes(v)?v:d,hm=(k,d,e)=>c.createHmac('sha256',k).update(d,'utf8').digest(e),sh=d=>c.createHash('sha256').update(d,'utf8').digest('hex'),enc=s=>encodeURIComponent(s).replace(/[!'()*]/g,x=>'%'+x.charCodeAt(0).toString(16).toUpperCase());
+          const signPut=(b,k,exp)=>{const dt=new Date().toISOString().replace(/[:-]|\.\d{3}/g,''),ds=dt.slice(0,8),h=`${b}.s3.${R}.amazonaws.com`,ek=k.split('/').map(enc).join('/'),sc=`${ds}/${R}/s3/aws4_request`,q={'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Credential':`${E.AWS_ACCESS_KEY_ID}/${sc}`,'X-Amz-Date':dt,'X-Amz-Expires':`${exp}`,'X-Amz-SignedHeaders':'content-type;host'};if(E.AWS_SESSION_TOKEN)q['X-Amz-Security-Token']=E.AWS_SESSION_TOKEN;const cq=Object.keys(q).sort().map(x=>`${enc(x)}=${enc(q[x])}`).join('&'),cr=['PUT',`/${ek}`,cq,`content-type:image/jpeg\nhost:${h}\n`,'content-type;host','UNSIGNED-PAYLOAD'].join('\n'),sg=hm(hm(hm(hm(`AWS4${E.AWS_SECRET_ACCESS_KEY}`,ds),R),'s3'),'aws4_request');return `https://${h}/${ek}?${cq}&X-Amz-Signature=${hm(sg,['AWS4-HMAC-SHA256',dt,sc,sh(cr)].join('\n'),'hex')}`;};
+          const out=(s,p)=>({statusCode:s,headers:{'Content-Type':'application/json','Access-Control-Allow-Origin':AO,'Cache-Control':'no-store'},body:JSON.stringify(p)}),cln=(v,n,f='')=>typeof v==='string'?v.replace(/[\u0000-\u001F\u007F]/g,'').trim().slice(0,n)||f:f;
+          exports.handler=async ev=>{try{
+            const rk=ev.routeKey||`${ev.requestContext?.http?.method} ${ev.rawPath}`;
+            if(rk==='GET /gallery'){const r=await db.send(new Q({TableName:T,IndexName:'StatusCreatedIndex',KeyConditionExpression:'#s=:v',ExpressionAttributeNames:{'#s':'status'},ExpressionAttributeValues:{':v':'curated'},ScanIndexForward:false,Limit:60}));return out(200,{items:(r.Items||[]).map(({stagingKey:_s,galleryKey:g,...i})=>({...i,imageUrl:`https://${CF}/${g}`,imageScale:1,status:'curated'}))});}
+            if(rk==='POST /submissions/presign'){
+              let b;try{b=JSON.parse(ev.body||'{}')}catch{return out(400,{error:'Invalid JSON.'})}
+              if(b.confirmedAdult!==true||b.confirmedConsent!==true)return out(400,{error:'18+ verification required.'});
+              if(b.contentType!=='image/jpeg')return out(400,{error:'Only image/jpeg accepted.'});
+              const id=c.randomUUID(),sk=`staging/${id}.jpg`,nw=new Date(),no=`No. ${Math.floor(100+Math.random()*899)}`;
+              await db.send(new P({TableName:T,Item:{id,archiveNumber:no,status:'pending',createdAt:nw.toISOString(),stagingKey:sk,caption:cln(b.caption,140,'Kept between shadow and velvet.'),quoteStyle:has(['italic','serif','typewriter'],b.quoteStyle,'italic'),quoteAttribution:cln(b.quoteAttribution,28)||undefined,chapter:has(['After Dark','Light & Shadow','Reflections','Erotica'],b.chapter,'After Dark'),locationLabel:cln(b.locationLabel,32,'Anonymous'),submittedDate:nw.toLocaleDateString('en-US',{month:'long',year:'numeric'}),curatorialNote:'Submitted anonymously. Verified 18+ and stripped of EXIF data.',filmTone:has(['natural','silver','lilac'],b.filmTone,'lilac'),tiltDeg:Number((((c.randomBytes(1)[0]%5)-2)*0.6).toFixed(2))||0.8,ageVerified:true,exifStripped:true}}));
+              return out(201,{id,archiveNumber:no,uploadUrl:signPut(SB,sk,120),objectKey:sk});
+            }
+            return out(404,{error:'Not found.'});
+          }catch(e){console.error(e);return out(500,{error:'Server error.'})}};
+
+  CuratorApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'lilac-curator-api-${EnvironmentName}'
+      Runtime: nodejs20.x
+      Handler: index.handler
+      Role: !GetAtt CuratorApiRole.Arn
+      Timeout: 15
+      MemorySize: 256
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref SubmissionsTable
+          STAGING_BUCKET: !Ref StagingBucket
+          GALLERY_BUCKET: !Ref GalleryBucket
+          CLOUDFRONT_DOMAIN: !GetAtt CloudFrontDistribution.DomainName
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+      Code:
+        ZipFile: |
+          const c=require('node:crypto'),{DynamoDBClient:D}=require('@aws-sdk/client-dynamodb'),{DynamoDBDocumentClient:DC,QueryCommand:Q,GetCommand:G,UpdateCommand:U,DeleteCommand:X}=require('@aws-sdk/lib-dynamodb'),{S3Client:S,CopyObjectCommand:CP,DeleteObjectCommand:DL}=require('@aws-sdk/client-s3');
+          const E=process.env,R=E.AWS_REGION||'us-east-1',T=E.TABLE_NAME,SB=E.STAGING_BUCKET,GB=E.GALLERY_BUCKET,CF=E.CLOUDFRONT_DOMAIN,AO=E.ALLOWED_ORIGIN,db=DC.from(new D({region:R})),s3=new S({region:R});
+          const hm=(k,d,e)=>c.createHmac('sha256',k).update(d,'utf8').digest(e),sh=d=>c.createHash('sha256').update(d,'utf8').digest('hex'),enc=s=>encodeURIComponent(s).replace(/[!'()*]/g,x=>'%'+x.charCodeAt(0).toString(16).toUpperCase());
+          const signGet=(b,k,exp)=>{const dt=new Date().toISOString().replace(/[:-]|\.\d{3}/g,''),ds=dt.slice(0,8),h=`${b}.s3.${R}.amazonaws.com`,ek=k.split('/').map(enc).join('/'),sc=`${ds}/${R}/s3/aws4_request`,q={'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Credential':`${E.AWS_ACCESS_KEY_ID}/${sc}`,'X-Amz-Date':dt,'X-Amz-Expires':`${exp}`,'X-Amz-SignedHeaders':'host'};if(E.AWS_SESSION_TOKEN)q['X-Amz-Security-Token']=E.AWS_SESSION_TOKEN;const cq=Object.keys(q).sort().map(x=>`${enc(x)}=${enc(q[x])}`).join('&'),cr=['GET',`/${ek}`,cq,`host:${h}\n`,'host','UNSIGNED-PAYLOAD'].join('\n'),sg=hm(hm(hm(hm(`AWS4${E.AWS_SECRET_ACCESS_KEY}`,ds),R),'s3'),'aws4_request');return `https://${h}/${ek}?${cq}&X-Amz-Signature=${hm(sg,['AWS4-HMAC-SHA256',dt,sc,sh(cr)].join('\n'),'hex')}`;};
+          const out=(s,p)=>({statusCode:s,headers:{'Content-Type':'application/json','Access-Control-Allow-Origin':AO,'Cache-Control':'no-store'},body:JSON.stringify(p)});
+          const getCur=async ev=>{const id=ev.pathParameters?.id;if(typeof id!=='string'||!/^[0-9a-f-]{36}$/i.test(id))return {e:out(400,{error:'Invalid ID.'})};const r=await db.send(new G({TableName:T,Key:{id}}));return r.Item?{id,it:r.Item}:{e:out(404,{error:'Not found.'})}};
+          exports.handler=async ev=>{try{
+            const rk=ev.routeKey||`${ev.requestContext?.http?.method} ${ev.rawPath}`;
+            if(rk==='GET /curator/pending'){const r=await db.send(new Q({TableName:T,IndexName:'StatusCreatedIndex',KeyConditionExpression:'#s=:v',ExpressionAttributeNames:{'#s':'status'},ExpressionAttributeValues:{':v':'pending'},ScanIndexForward:false,Limit:50}));return out(200,{items:(r.Items||[]).map(i=>({...i,imageUrl:signGet(SB,i.stagingKey,300),imageScale:1,status:'pending'}))});}
+            if(rk==='POST /curator/submissions/{id}/approve'){
+              const {id,it,e}=await getCur(ev);if(e)return e;if(it.status==='curated')return out(200,{status:'curated',id});
+              const gk=`media/${id}.jpg`;
+              await s3.send(new CP({Bucket:GB,Key:gk,CopySource:`${SB}/${it.stagingKey}`,ContentType:'image/jpeg',CacheControl:'public, max-age=31536000, immutable',MetadataDirective:'REPLACE',ServerSideEncryption:'AES256'}));
+              await s3.send(new DL({Bucket:SB,Key:it.stagingKey}));
+              await db.send(new U({TableName:T,Key:{id},UpdateExpression:'SET #s=:c,galleryKey=:g,approvedAt=:a',ExpressionAttributeNames:{'#s':'status'},ExpressionAttributeValues:{':c':'curated',':g':gk,':a':new Date().toISOString()}}));
+              return out(200,{id,status:'curated',imageUrl:`https://${CF}/${gk}`});
+            }
+            if(rk==='DELETE /curator/submissions/{id}'){
+              const {id,it,e}=await getCur(ev);if(e)return e;
+              if(it.stagingKey)await s3.send(new DL({Bucket:SB,Key:it.stagingKey})).catch(()=>{});
+              if(it.galleryKey)await s3.send(new DL({Bucket:GB,Key:it.galleryKey})).catch(()=>{});
+              await db.send(new X({TableName:T,Key:{id}}));return out(200,{deleted:true,id});
+            }
+            return out(404,{error:'Not found.'});
+          }catch(e){console.error(e);return out(500,{error:'Server error.'})}};
+
+  # ===========================================================================
+  # 6. API GATEWAY HTTP API v2 (Throttled + Cognito JWT Curator Authorizer)
+  # ===========================================================================
+  LilacHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub 'lilac-http-api-${EnvironmentName}'
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowMethods:
+          - GET
+          - POST
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+        MaxAge: 300
+
+  CuratorJwtAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      Name: CuratorCognitoJwtAuthorizer
+      ApiId: !Ref LilacHttpApi
+      AuthorizerType: JWT
+      IdentitySource:
+        - '$request.header.Authorization'
+      JwtConfiguration:
+        Audience:
+          - !Ref CuratorUserPoolClient
+        Issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${CuratorUserPool}'
+
+  PublicApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref LilacHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt PublicApiFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  CuratorApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref LilacHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt CuratorApiFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  RouteGetGallery:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref LilacHttpApi
+      RouteKey: 'GET /gallery'
+      Target: !Sub 'integrations/${PublicApiIntegration}'
+
+  RoutePresignSubmission:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref LilacHttpApi
+      RouteKey: 'POST /submissions/presign'
+      Target: !Sub 'integrations/${PublicApiIntegration}'
+
+  RouteCuratorPending:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref LilacHttpApi
+      RouteKey: 'GET /curator/pending'
+      AuthorizationType: JWT
+      AuthorizerId: !Ref CuratorJwtAuthorizer
+      Target: !Sub 'integrations/${CuratorApiIntegration}'
+
+  RouteCuratorApprove:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref LilacHttpApi
+      RouteKey: 'POST /curator/submissions/{id}/approve'
+      AuthorizationType: JWT
+      AuthorizerId: !Ref CuratorJwtAuthorizer
+      Target: !Sub 'integrations/${CuratorApiIntegration}'
+
+  RouteCuratorDelete:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref LilacHttpApi
+      RouteKey: 'DELETE /curator/submissions/{id}'
+      AuthorizationType: JWT
+      AuthorizerId: !Ref CuratorJwtAuthorizer
+      Target: !Sub 'integrations/${CuratorApiIntegration}'
+
+  ApiDefaultStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref LilacHttpApi
+      StageName: '$default'
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 25
+        ThrottlingRateLimit: 10
+
+  PublicLambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PublicApiFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${LilacHttpApi}/*'
+
+  CuratorLambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CuratorApiFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${LilacHttpApi}/*'
+
+Outputs:
+  CloudFrontURL:
+    Description: Live HTTPS URL for The Lilac Project frontend and curated media
+    Value: !Sub 'https://${CloudFrontDistribution.DomainName}'
+
+  CloudFrontDomain:
+    Description: Value for VITE_CLOUDFRONT_DOMAIN
+    Value: !GetAtt CloudFrontDistribution.DomainName
+
+  CloudFrontDistributionId:
+    Description: Distribution ID used for cache invalidation after frontend deploys
+    Value: !Ref CloudFrontDistribution
+
+  FrontendBucketName:
+    Description: S3 bucket to upload the Vite dist/ build into
+    Value: !Ref FrontendBucket
+
+  ApiEndpoint:
+    Description: Value for VITE_AWS_API_ENDPOINT
+    Value: !GetAtt LilacHttpApi.ApiEndpoint
+
+  CognitoUserPoolId:
+    Description: Cognito User Pool ID for creating curator accounts via AWS CLI/Console
+    Value: !Ref CuratorUserPool
+
+  CognitoClientId:
+    Description: Value for VITE_COGNITO_CLIENT_ID
+    Value: !Ref CuratorUserPoolClient
+
+  AwsRegion:
+    Description: Value for VITE_AWS_REGION
+    Value: !Ref AWS::Region

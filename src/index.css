@@ -1,0 +1,91 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Cormorant Garamond", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-obsidian: #070709;
+  --color-surface: #111115;
+  --color-surface-elevated: #17171D;
+  --color-lilac: #C8A2C8;
+  --color-lilac-soft: #DFC7E2;
+  --color-lilac-muted: #937698;
+  --color-paper: #F2EFE9;
+  --color-paper-ink: #1C1A1E;
+}
+
+@layer base {
+  html {
+    background-color: #070709;
+    color: #F1EFEA;
+    font-family: var(--font-sans);
+    letter-spacing: 0.01em;
+    color-scheme: dark;
+  }
+
+  body {
+    overflow-x: hidden;
+    background-color: #070709;
+  }
+
+  h1, h2, h3 {
+    text-wrap: balance;
+  }
+}
+
+/* Authentic Polaroid matte paper stock surface */
+.polaroid-paper {
+  background: linear-gradient(165deg, #F6F4EE 0%, #EFECE5 58%, #E9E5DC 100%);
+  box-shadow:
+    0 22px 48px -18px rgba(0, 0, 0, 0.82),
+    0 6px 16px -4px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    inset 0 -1px 2px rgba(28, 26, 30, 0.08);
+}
+
+/* Subtle inset aperture depth around the photographic emulsion */
+.polaroid-aperture {
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.35),
+    0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+/* Subtle darkroom film grain overlay */
+.film-vignette {
+  background: radial-gradient(
+    ellipse at center,
+    transparent 58%,
+    rgba(7, 7, 9, 0.28) 100%
+  );
+}
+
+/* Custom restrained darkroom scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #070709;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #23232B;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #363442;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
