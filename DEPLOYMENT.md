@@ -108,7 +108,7 @@ VITE_AWS_REGION="us-east-1"
 Install dependencies and build the static bundle:
 
 ```bash
-npm ci
+npm install
 npm run build
 ```
 
